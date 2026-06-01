@@ -146,12 +146,18 @@ def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataF
                 })
             
             elif data == "audience":
-                rows_all.append({
-                    "created": row.get("created"),
-                    "gender": row.get("gender"),
-                    "age": row.get("age"),
-                    "subscribers": row.get("subscribers")
-                })
+                created = row.get("created")
+                all_data = row.get("all", {})
+
+                for key, subscribers in all_data.items():
+                    gender, age = key.split(".", 1)
+
+                    rows_all.append({
+                        "created": created,
+                        "gender": gender,
+                        "age": age,
+                        "subscribers": subscribers
+                    })
 
 
         params["after"] = payload.get("after")
@@ -167,7 +173,7 @@ def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataF
 def main() -> None:
     start_time = time.perf_counter()
 
-    DATE_TO = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    DATE_TO = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
 
     subs = pd.read_csv(BASE_SUBS_PATH)
     posts = pd.read_csv(BASE_POSTS_PATH)
@@ -187,7 +193,7 @@ def main() -> None:
     subs_date_from = (max_subs_date - timedelta(days=7)).strftime("%Y-%m-%d")
     posts_date_from = (max_posts_date - timedelta(days=7)).strftime("%Y-%m-%d")
     stories_date_from = (max_stories_date - timedelta(days=1)).strftime("%Y-%m-%d")
-    audience_date_from = (max_audience_date - timedelta(days=1)).strftime("%Y-%m-%d")
+    audience_date_from = (max_audience_date - timedelta(days=60)).strftime("%Y-%m-%d")
 
     subs_increment = load_data_from_livedune("history", subs_date_from, DATE_TO)
     posts_increment = load_data_from_livedune("posts", posts_date_from, DATE_TO)
