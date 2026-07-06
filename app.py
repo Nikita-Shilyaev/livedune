@@ -30,7 +30,7 @@ def extract_hashtags(text):
 
 def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataFrame:
     ACCOUNT_ID = "2289148"
-    TOKEN_PATH = "D:/Загрузки (диск D)/КЮ/ETL/Livedune/token.txt"
+    TOKEN_PATH = "D:/KY/ETL/Livedune/token.txt"
 
     endpoint_map = {
         "history": "history",
@@ -193,7 +193,7 @@ def main() -> None:
     subs_date_from = (max_subs_date - timedelta(days=7)).strftime("%Y-%m-%d")
     posts_date_from = (max_posts_date - timedelta(days=7)).strftime("%Y-%m-%d")
     stories_date_from = (max_stories_date - timedelta(days=1)).strftime("%Y-%m-%d")
-    audience_date_from = (max_audience_date - timedelta(days=60)).strftime("%Y-%m-%d")
+    audience_date_from = (max_audience_date - timedelta(days=14)).strftime("%Y-%m-%d")
 
     subs_increment = load_data_from_livedune("history", subs_date_from, DATE_TO)
     posts_increment = load_data_from_livedune("posts", posts_date_from, DATE_TO)
