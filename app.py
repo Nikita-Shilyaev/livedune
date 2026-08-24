@@ -1,24 +1,69 @@
+"""Обновление витрин Livedune (Google Drive) инкрементами из API livedune.com.
+
+Витрины (subs/posts/stories/audience) — потоковые данные, поэтому на каждом
+прогоне запрашивается окно от последней даты, уже сохранённой в витрине (с
+нахлестом назад — свой для каждой витрины, см. *_LOOKBACK_DAYS), до дня
+запуска минус DATE_TO_LAG_DAYS: Livedune донасчитывает данные за последние
+сутки не сразу. hashtags.csv — не отдельный источник, а производная от
+posts.csv: пересчитывается целиком при каждом обновлении постов.
+
+Логика окна и дедупликации не менялась при переходе на id вместо локальных
+путей — только чтение/запись переехали на Google Drive API.
+"""
+
+import argparse
+import io
 import logging
 import re
+import sys
 import time
-from datetime import datetime, timedelta
+from configparser import ConfigParser
 from pathlib import Path
 
-import requests
+PROJECT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_DIR))
+
 import pandas as pd
+import requests
 
+from lib.drive_client import download_bytes, get_drive_service, update_file_bytes
+from lib.pipeline_state import update_pipeline_state
 
-BASE_SUBS_PATH = Path("G:/Общие диски/12. DATA/Data/processed/datamarts/Livedune/subs.csv")
-BASE_POSTS_PATH = Path("G:/Общие диски/12. DATA/Data/processed/datamarts/Livedune/posts.csv")
-BASE_STORIES_PATH = Path("G:/Общие диски/12. DATA/Data/processed/datamarts/Livedune/stories.csv")
-BASE_AUDIENCE_PATH = Path("G:/Общие диски/12. DATA/Data/processed/datamarts/Livedune/audience.csv")
-HASHTAGS_PATH = Path("G:/Общие диски/12. DATA/Data/processed/datamarts/Livedune/hashtags.csv")
+CONFIG_PATH = PROJECT_DIR / "config.ini"
 
+LAYER = "mart"
+
+# нахлест назад от последней сохранённой даты витрины при запросе инкремента
+SUBS_LOOKBACK_DAYS = 7
+POSTS_LOOKBACK_DAYS = 7
+STORIES_LOOKBACK_DAYS = 1
+AUDIENCE_LOOKBACK_DAYS = 14
+
+# Livedune донасчитывает данные за последние сутки не сразу
+DATE_TO_LAG_DAYS = 2
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
+logger = logging.getLogger(__name__)
+
+config = ConfigParser()
+config.read(CONFIG_PATH, encoding="utf-8")
+
+CREDS_PATH = PROJECT_DIR / config["DRIVE_API"]["creds"]
+TOKEN_PATH = PROJECT_DIR / config["DRIVE_API"]["token"]
+
+LIVEDUNE_ACCOUNT_ID = config["LIVEDUNE"]["account_id"]
+LIVEDUNE_TOKEN_PATH = PROJECT_DIR / config["LIVEDUNE"]["token_path"]
+
+SUBS_MART_ID = config["MART"]["subs_id"]
+POSTS_MART_ID = config["MART"]["posts_id"]
+STORIES_MART_ID = config["MART"]["stories_id"]
+AUDIENCE_MART_ID = config["MART"]["audience_id"]
+HASHTAGS_MART_ID = config["MART"]["hashtags_id"]
+PIPELINE_STATE_ID = config["PIPELINE_STATE"]["pipeline_state_id"]
 
 
 def extract_hashtags(text):
@@ -29,9 +74,6 @@ def extract_hashtags(text):
 
 
 def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataFrame:
-    ACCOUNT_ID = "2289148"
-    TOKEN_PATH = "D:/KY/ETL/Livedune/token.txt"
-
     endpoint_map = {
         "history": "history",
         "posts": "posts",
@@ -76,10 +118,9 @@ def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataF
         "audience": ["created", "gender", "age", "subscribers"],
     }
 
-    with open(TOKEN_PATH, "r", encoding="utf-8") as file:
-        access_token = file.read().strip()
+    access_token = LIVEDUNE_TOKEN_PATH.read_text(encoding="utf-8").strip()
 
-    url = f"https://api.livedune.com/accounts/{ACCOUNT_ID}/{endpoint_map[data]}"
+    url = f"https://api.livedune.com/accounts/{LIVEDUNE_ACCOUNT_ID}/{endpoint_map[data]}"
     params = {
         "access_token": access_token,
         "date_from": date_from,
@@ -144,7 +185,7 @@ def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataF
                     "subscribers": row.get("actions", {}).get("subscribers"),
                     "shares": row.get("actions", {}).get("shares"),
                 })
-            
+
             elif data == "audience":
                 created = row.get("created")
                 all_data = row.get("all", {})
@@ -159,7 +200,6 @@ def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataF
                         "subscribers": subscribers
                     })
 
-
         params["after"] = payload.get("after")
 
     df = pd.DataFrame(rows_all, columns=columns_map[data])
@@ -170,15 +210,18 @@ def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataF
     return df
 
 
-def main() -> None:
+def main(ds_run=None) -> None:
     start_time = time.perf_counter()
 
-    DATE_TO = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+    run_date = pd.to_datetime(ds_run).normalize() if ds_run else pd.Timestamp.today().normalize()
+    date_to = (run_date - pd.Timedelta(days=DATE_TO_LAG_DAYS)).strftime("%Y-%m-%d")
 
-    subs = pd.read_csv(BASE_SUBS_PATH)
-    posts = pd.read_csv(BASE_POSTS_PATH)
-    stories = pd.read_csv(BASE_STORIES_PATH)
-    audience = pd.read_csv(BASE_AUDIENCE_PATH)
+    service = get_drive_service(CREDS_PATH, TOKEN_PATH)
+
+    subs = pd.read_csv(download_bytes(service, SUBS_MART_ID))
+    posts = pd.read_csv(download_bytes(service, POSTS_MART_ID))
+    stories = pd.read_csv(download_bytes(service, STORIES_MART_ID))
+    audience = pd.read_csv(download_bytes(service, AUDIENCE_MART_ID))
 
     subs["created"] = pd.to_datetime(subs["created"])
     posts["created"] = pd.to_datetime(posts["created"])
@@ -190,18 +233,22 @@ def main() -> None:
     max_stories_date = stories["created"].max().normalize()
     max_audience_date = audience["created"].max().normalize()
 
-    subs_date_from = (max_subs_date - timedelta(days=7)).strftime("%Y-%m-%d")
-    posts_date_from = (max_posts_date - timedelta(days=7)).strftime("%Y-%m-%d")
-    stories_date_from = (max_stories_date - timedelta(days=1)).strftime("%Y-%m-%d")
-    audience_date_from = (max_audience_date - timedelta(days=14)).strftime("%Y-%m-%d")
+    subs_date_from = (max_subs_date - pd.Timedelta(days=SUBS_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    posts_date_from = (max_posts_date - pd.Timedelta(days=POSTS_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    stories_date_from = (max_stories_date - pd.Timedelta(days=STORIES_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    audience_date_from = (max_audience_date - pd.Timedelta(days=AUDIENCE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
 
-    subs_increment = load_data_from_livedune("history", subs_date_from, DATE_TO)
-    posts_increment = load_data_from_livedune("posts", posts_date_from, DATE_TO)
-    stories_increment = load_data_from_livedune("stories", stories_date_from, DATE_TO)
-    audience_increment = load_data_from_livedune("audience", audience_date_from, DATE_TO)
+    subs_increment = load_data_from_livedune("history", subs_date_from, date_to)
+    posts_increment = load_data_from_livedune("posts", posts_date_from, date_to)
+    stories_increment = load_data_from_livedune("stories", stories_date_from, date_to)
+    audience_increment = load_data_from_livedune("audience", audience_date_from, date_to)
 
     if subs_increment.empty:
-        logging.info("Инкремент по подписчикам пустой. Обновление не требуется.")
+        logger.info(
+            "Инкремент по подписчикам за период %s … %s пустой. Обновление не требуется.",
+            subs_date_from,
+            date_to,
+        )
     else:
         subs_result = (
             pd.concat([subs, subs_increment], ignore_index=True)
@@ -209,33 +256,45 @@ def main() -> None:
             .sort_values(by="created")
         )
         subs_result[["lost", "gained"]] = subs_result[["lost", "gained"]].fillna(0).astype(int)
-        subs_result.to_csv(BASE_SUBS_PATH, index=False)
 
-        logging.info(
-            "Файл с историей подписчиков успешно обновлен. Добавлено строк: %s.",
+        out = io.BytesIO()
+        subs_result.to_csv(out, index=False)
+        update_file_bytes(service, SUBS_MART_ID, out.getvalue(), "text/csv")
+        update_pipeline_state(service, PIPELINE_STATE_ID, "livedune_subs", LAYER, date_to)
+
+        logger.info(
+            "Витрина подписчиков за период %s … %s успешно обновлена. Добавлено строк: %s.",
+            subs_date_from,
+            date_to,
             len(subs_increment),
         )
 
     if posts_increment.empty:
-        logging.info("Инкремент по постам пустой. Обновление не требуется.")
+        logger.info(
+            "Инкремент по постам за период %s … %s пустой. Обновление не требуется.",
+            posts_date_from,
+            date_to,
+        )
     else:
         posts_result = (
             pd.concat([posts, posts_increment], ignore_index=True)
             .drop_duplicates(subset=["post_id"], keep="last")
             .sort_values(by="created")
         )
-        posts_result.to_csv(BASE_POSTS_PATH, index=False)
 
-        logging.info(
-            "Файл с постами успешно обновлен. Добавлено строк: %s.",
+        out = io.BytesIO()
+        posts_result.to_csv(out, index=False)
+        update_file_bytes(service, POSTS_MART_ID, out.getvalue(), "text/csv")
+        update_pipeline_state(service, PIPELINE_STATE_ID, "livedune_posts", LAYER, date_to)
+
+        logger.info(
+            "Витрина постов за период %s … %s успешно обновлена. Добавлено строк: %s.",
+            posts_date_from,
+            date_to,
             len(posts_increment),
         )
 
-        hashtags = (
-            posts_result[["post_id", "text"]]
-            .copy()
-        )
-
+        hashtags = posts_result[["post_id", "text"]].copy()
         hashtags["hashtags"] = hashtags["text"].apply(extract_hashtags)
 
         hashtags_result = (
@@ -244,48 +303,91 @@ def main() -> None:
             .dropna()
             .rename(columns={"hashtags": "hashtag"})
         )
-        hashtags_result.to_csv(HASHTAGS_PATH, index=False)
 
-        logging.info(
-            "Файл с хэштегами успешно обновлен."
+        out = io.BytesIO()
+        hashtags_result.to_csv(out, index=False)
+        update_file_bytes(service, HASHTAGS_MART_ID, out.getvalue(), "text/csv")
+        update_pipeline_state(service, PIPELINE_STATE_ID, "livedune_hashtags", LAYER, date_to)
+
+        logger.info(
+            "Витрина хэштегов пересчитана из постов за период %s … %s.",
+            posts_date_from,
+            date_to,
         )
 
     if stories_increment.empty:
-        logging.info("Инкремент по сторис пустой. Обновление не требуется.")
+        logger.info(
+            "Инкремент по сторис за период %s … %s пустой. Обновление не требуется.",
+            stories_date_from,
+            date_to,
+        )
     else:
         stories_result = (
             pd.concat([stories, stories_increment], ignore_index=True)
             .drop_duplicates(subset=["story_id"], keep="last")
             .sort_values(by="created")
         )
-        stories_result.to_csv(BASE_STORIES_PATH, index=False)
 
-        logging.info(
-            "Файл со сторис успешно обновлен. Добавлено строк: %s.",
+        out = io.BytesIO()
+        stories_result.to_csv(out, index=False)
+        update_file_bytes(service, STORIES_MART_ID, out.getvalue(), "text/csv")
+        update_pipeline_state(service, PIPELINE_STATE_ID, "livedune_stories", LAYER, date_to)
+
+        logger.info(
+            "Витрина сторис за период %s … %s успешно обновлена. Добавлено строк: %s.",
+            stories_date_from,
+            date_to,
             len(stories_increment),
         )
-    
+
     if audience_increment.empty:
-        logging.info("Инкремент по аудитории пустой. Обновление не требуется.")
+        logger.info(
+            "Инкремент по аудитории за период %s … %s пустой. Обновление не требуется.",
+            audience_date_from,
+            date_to,
+        )
     else:
         audience_result = (
             pd.concat([audience, audience_increment], ignore_index=True)
             .drop_duplicates(subset=["created", "gender", "age"], keep="last")
             .sort_values(by=["created", "gender"])
         )
-        audience_result.to_csv(BASE_AUDIENCE_PATH, index=False)
 
-        logging.info(
-            "Файл с аудиторией успешно обновлен. Добавлено строк: %s.",
+        out = io.BytesIO()
+        audience_result.to_csv(out, index=False)
+        update_file_bytes(service, AUDIENCE_MART_ID, out.getvalue(), "text/csv")
+        update_pipeline_state(service, PIPELINE_STATE_ID, "livedune_audience", LAYER, date_to)
+
+        logger.info(
+            "Витрина аудитории за период %s … %s успешно обновлена. Добавлено строк: %s.",
+            audience_date_from,
+            date_to,
             len(audience_increment),
         )
 
+    logger.info("Готово: обновление витрин Livedune за период по %s выполнено", date_to)
 
     elapsed = time.perf_counter() - start_time
-    logging.info(
-        "Время выполнения: %.2f сек.", elapsed
+    logger.info("Время выполнения: %.2f сек.", elapsed)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Обновление витрин Livedune инкрементами из API livedune.com"
     )
+    parser.add_argument(
+        "--date",
+        dest="ds_run",
+        default=None,
+        help=(
+            "Дата запуска в формате YYYY-MM-DD (по умолчанию сегодня). "
+            "Данные запрашиваются по эту дату минус %s дня(-ей)."
+            % DATE_TO_LAG_DAYS
+        ),
+    )
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    main(args.ds_run)

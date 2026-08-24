@@ -1,3 +1,7 @@
 token.txt
 *.json
 *.ipynb
+config.ini
+creds/
+__pycache__/
+*.pyc
