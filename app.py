@@ -200,7 +200,12 @@ def load_data_from_livedune(data: str, date_from: str, date_to: str) -> pd.DataF
                         "subscribers": subscribers
                     })
 
-        params["after"] = payload.get("after")
+        # последняя страница: курсора нет или он не сдвинулся — иначе без
+        # after (или с тем же after) снова запросили бы ту же страницу
+        next_after = payload.get("after")
+        if not next_after or next_after == params.get("after"):
+            break
+        params["after"] = next_after
 
     df = pd.DataFrame(rows_all, columns=columns_map[data])
 
